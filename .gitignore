@@ -1,2 +1,8 @@
 node_modules
 .env
+*.pth
+*.pt
+backend/models/*.pth
+backend/models/*.pt
+backend/vit_bloodsmear_finetuned.pth
+backend/best_model.pth
