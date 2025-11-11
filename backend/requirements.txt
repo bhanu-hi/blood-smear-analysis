@@ -6,3 +6,6 @@ flask-cors
 pymongo
 pillow
 numpy
+gunicorn
+python-dotenv
+werkzeug

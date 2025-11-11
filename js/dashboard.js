@@ -1,7 +1,7 @@
 // js/dashboard.js - Updated for Flask backend
 import { requireAuth, updateUserInfo } from './auth.js';
 
-const API_BASE = 'http://localhost:5001/api';
+const API_BASE = '/api';
 
 document.addEventListener('DOMContentLoaded', function() {
     const user = requireAuth();

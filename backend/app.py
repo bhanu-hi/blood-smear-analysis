@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, session
 from flask_cors import CORS
 from pymongo import MongoClient
 from datetime import datetime, timedelta
@@ -12,25 +12,52 @@ import os
 import uuid
 import torchvision.transforms as transforms
 import torchvision.models as models
+from dotenv import load_dotenv
+from werkzeug.security import generate_password_hash, check_password_hash
+import re
+
+# Load environment variables from .env file in parent directory
+env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), '.env')
+load_dotenv(env_path)
 
 app = Flask(__name__)
 CORS(app)
 
-# MongoDB Configuration (Authenticated)
-MONGO_URI = 'mongodb://bhanu:bhanu123@localhost:27017/bloodsmear?authSource=admin'
-DB_NAME = 'bloodsmear'
+# MongoDB Configuration - Try Atlas first, fallback to local
+MONGO_URI_ATLAS = os.getenv('MONGO_URI_ATLAS')
+MONGO_URI_LOCAL = os.getenv('MONGO_URI', 'mongodb://bhanu:bhanu123@localhost:27017/bloodsmear?authSource=admin')
 
-# Connect to MongoDB
-client = MongoClient(MONGO_URI)
-db = client[DB_NAME]
-users_collection = db['users']
-analyses_collection = db['analyses']
+# Use Atlas if available, otherwise use local
+MONGO_URI = MONGO_URI_ATLAS if MONGO_URI_ATLAS else MONGO_URI_LOCAL
+DB_NAME = os.getenv('MONGODB_DB_NAME', 'bloodsmear')
 
-print(f"Connected to MongoDB: {DB_NAME}")
+print(f"[INFO] Using MongoDB: {'Atlas' if MONGO_URI_ATLAS else 'Local'}")
+
+# Connect to MongoDB with error handling
+try:
+    client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=10000)
+    # Test connection
+    client.admin.command('ping')
+    db = client[DB_NAME]
+    users_collection = db['users']
+    analyses_collection = db['analyses']
+    print(f"[SUCCESS] Connected to MongoDB: {DB_NAME}")
+except Exception as e:
+    print(f"[ERROR] MongoDB connection failed: {e}")
+    print(f"MONGO_URI: {MONGO_URI[:50]}...")
+    # Don't crash, let the app start anyway
+    db = None
+    users_collection = None
+    analyses_collection = None
 
 class BloodSmearAnalyzer:
     def __init__(self, model_path='models/best_model.pth'):
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        
+        # Get absolute path to model file
+        if not os.path.isabs(model_path):
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+            model_path = os.path.join(base_dir, model_path)
         
         checkpoint = torch.load(model_path, map_location=self.device)
         self.class_names = checkpoint['class_names']
@@ -93,56 +120,132 @@ class BloodSmearAnalyzer:
         except Exception as e:
             return {'error': str(e), 'status': 'error'}
 
-analyzer = BloodSmearAnalyzer('models/best_model.pth')
+# Lazy load analyzer (load on first request to avoid startup timeout)
+analyzer = None
+
+def get_analyzer():
+    global analyzer
+    if analyzer is None:
+        print("Loading model...")
+        # Try to download model if it doesn't exist
+        model_path = 'models/best_model.pth'
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        full_model_path = os.path.join(base_dir, model_path)
+        
+        if not os.path.exists(full_model_path):
+            print(f"Model not found at {full_model_path}")
+            # Try to download from Google Drive
+            model_url = os.getenv('MODEL_URL')
+            if model_url:
+                print(f"Downloading model from {model_url}")
+                os.makedirs(os.path.dirname(full_model_path), exist_ok=True)
+                import urllib.request
+                urllib.request.urlretrieve(model_url, full_model_path)
+                print("Model downloaded successfully")
+            else:
+                raise FileNotFoundError(f"Model file not found and MODEL_URL not set")
+        
+        analyzer = BloodSmearAnalyzer(model_path)
+        print("Model loaded successfully")
+    return analyzer
 
 @app.route('/api/register', methods=['POST'])
 def register():
     try:
+        if users_collection is None:
+            return jsonify({'error': 'Database not connected'}), 503
+            
         data = request.json
-        email = data.get('email')
-        password = data.get('password')
-        name = data.get('name')
+        email = data.get('email', '').strip().lower()
+        password = data.get('password', '')
+        name = data.get('name', '').strip()
         role = data.get('role', 'technician')
         
+        # Validation
+        if not email or not password or not name:
+            return jsonify({'error': 'All fields are required'}), 400
+        
+        # Email validation
+        email_regex = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+        if not re.match(email_regex, email):
+            return jsonify({'error': 'Invalid email format'}), 400
+        
+        # Password validation
+        if len(password) < 6:
+            return jsonify({'error': 'Password must be at least 6 characters'}), 400
+        
+        # Check if user exists
         existing_user = users_collection.find_one({'email': email})
         if existing_user:
-            return jsonify({'error': 'User already exists'}), 400
+            return jsonify({'error': 'Email already registered'}), 400
+        
+        # Hash password
+        hashed_password = generate_password_hash(password, method='pbkdf2:sha256')
         
         user_id = str(uuid.uuid4())
         user_data = {
             'user_id': user_id,
             'email': email,
-            'password': password,
+            'password': hashed_password,
             'name': name,
             'role': role,
-            'created_at': datetime.utcnow()
+            'created_at': datetime.utcnow(),
+            'last_login': None,
+            'is_active': True
         }
         
         users_collection.insert_one(user_data)
         
+        print(f"[SUCCESS] User registered: {email}")
+        
         return jsonify({
-            'message': 'User registered successfully',
+            'message': 'Registration successful',
             'user': {
                 'user_id': user_id,
                 'email': email,
                 'name': name,
                 'role': role
             }
-        })
+        }), 201
         
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f"[ERROR] Registration failed: {e}")
+        return jsonify({'error': 'Registration failed. Please try again.'}), 500
 
 @app.route('/api/login', methods=['POST'])
 def login():
     try:
+        if users_collection is None:
+            return jsonify({'error': 'Database not connected'}), 503
+            
         data = request.json
-        email = data.get('email')
-        password = data.get('password')
+        email = data.get('email', '').strip().lower()
+        password = data.get('password', '')
         
-        user = users_collection.find_one({'email': email, 'password': password})
+        # Validation
+        if not email or not password:
+            return jsonify({'error': 'Email and password are required'}), 400
+        
+        # Find user
+        user = users_collection.find_one({'email': email})
         if not user:
-            return jsonify({'error': 'Invalid credentials'}), 401
+            return jsonify({'error': 'Invalid email or password'}), 401
+        
+        # Check if account is active
+        if not user.get('is_active', True):
+            return jsonify({'error': 'Account is deactivated'}), 403
+        
+        # Verify password
+        if not check_password_hash(user['password'], password):
+            return jsonify({'error': 'Invalid email or password'}), 401
+        
+        # Update last login
+        users_collection.update_one(
+            {'user_id': user['user_id']},
+            {'$set': {'last_login': datetime.utcnow()}}
+        )
+        
+        print(f"[SUCCESS] User logged in: {email}")
         
         return jsonify({
             'message': 'Login successful',
@@ -150,12 +253,14 @@ def login():
                 'user_id': user['user_id'],
                 'email': user['email'],
                 'name': user['name'],
-                'role': user['role']
+                'role': user['role'],
+                'created_at': user['created_at'].isoformat() if user.get('created_at') else None
             }
-        })
+        }), 200
         
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f"[ERROR] Login failed: {e}")
+        return jsonify({'error': 'Login failed. Please try again.'}), 500
 
 @app.route('/api/analyze', methods=['POST'])
 def analyze_image():
@@ -168,7 +273,7 @@ def analyze_image():
         if not image_data:
             return jsonify({'error': 'No image data provided'}), 400
         
-        result = analyzer.predict(image_data)
+        result = get_analyzer().predict(image_data)
         
         if result['status'] == 'error':
             return jsonify({'error': result['error']}), 500
@@ -239,35 +344,40 @@ def get_user_stats(user_id):
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
+@app.route('/', methods=['GET'])
+def root():
+    return jsonify({
+        'message': 'Blood Smear Analysis API',
+        'version': '1.0',
+        'endpoints': {
+            'health': '/api/health',
+            'register': '/api/register',
+            'login': '/api/login',
+            'analyze': '/api/analyze',
+            'results': '/api/results',
+            'stats': '/api/stats/<user_id>'
+        }
+    })
+
 @app.route('/api/health', methods=['GET'])
 def health_check():
+    mongodb_status = False
     try:
-        test_image = Image.new('RGB', (224, 224), color='black')
-        buffered = io.BytesIO()
-        test_image.save(buffered, format="JPEG")
-        test_image_data = base64.b64encode(buffered.getvalue()).decode()
-        
-        result = analyzer.predict(test_image_data)
-        
-        return jsonify({
-            'status': 'healthy',
-            'model_loaded': True,
-            'device': str(analyzer.device),
-            'test_prediction_status': result['status']
-        })
-    except Exception as e:
-        return jsonify({
-            'status': 'unhealthy',
-            'model_loaded': False,
-            'error': str(e)
-        }), 500
+        if db is not None:
+            client.admin.command('ping')
+            mongodb_status = True
+    except:
+        pass
+    
+    return jsonify({
+        'status': 'healthy',
+        'model_loaded': analyzer is not None,
+        'mongodb_connected': mongodb_status,
+        'mongo_uri_set': bool(os.getenv('MONGO_URI')),
+        'model_url_set': bool(os.getenv('MODEL_URL'))
+    })
 
 if __name__ == '__main__':
-    model_path = 'models/best_model.pth'
-    if not os.path.exists(model_path):
-        print(f"Warning: Model file '{model_path}' not found")
-    
-    print(f"Using device: {analyzer.device}")
     print("Starting Flask server on http://0.0.0.0:5001")
-    
+    print("Model will be loaded on first analysis request")
     app.run(host='0.0.0.0', port=5001, debug=True)
